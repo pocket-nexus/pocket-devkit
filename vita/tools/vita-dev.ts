@@ -56,7 +56,7 @@ async function main(): Promise<void> {
   bun run vita native  --app devkit [--runtime file.runtime.json]
   bun run vita stage   --file x.vpk [--name x.vpk] [--into card|app]
   bun run vita capture --app devkit [--out frame.png]
-  bun run vita reload|reset|menu --app devkit
+  bun run vita reload|reset|menu|kill --app devkit
   bun run vita watch   --app devkit [--watch-dir dir]
 build compiles vita/app (Pocket Devkit) or --config's application into the
 Devkit program; --generic builds the generic runtime instead. A build for
@@ -96,12 +96,31 @@ L+R+SELECT opens the menu.`);
     const tools = await prepareVitaUsb({ host: true });
     mkdirSync(share, { recursive: true });
     const lock = join(share, "serve.lock");
-    try { mkdirSync(lock); } catch { throw new Error(`USB host already owns ${share}; stop it before starting another`); }
+    const ownerFile = join(lock, "owner.json");
+    const claimLock = () => {
+      mkdirSync(lock);
+      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid }));
+    };
+    try {
+      claimLock();
+    } catch {
+      let alive = false;
+      try {
+        const owner = JSON.parse(readFileSync(ownerFile, "utf8"));
+        if (typeof owner?.pid === "number" && owner.pid > 0) {
+          process.kill(owner.pid, 0);
+          alive = true;
+        }
+      } catch {}
+      if (alive) throw new Error(`USB host already owns ${share}; stop it before starting another`);
+      rmSync(lock, { recursive: true, force: true });
+      claimLock();
+    }
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let captures: ReturnType<typeof setInterval> | undefined;
     try {
       client.startSession();
-      child = Bun.spawn([tools.host, "-t", "2000", share], { cwd: share, stdin: "pipe", stdout: "inherit", stderr: "inherit" });
+      child = Bun.spawn([tools.host, "--share", share, "--title", title], { cwd: share, stdin: "pipe", stdout: "inherit", stderr: "inherit" });
       const stop = () => child?.kill();
       process.on("SIGINT", stop); process.on("SIGTERM", stop);
       console.log(`USB host serving ${title} from ${share}; waiting for Pocket Devkit`);
@@ -123,13 +142,13 @@ L+R+SELECT opens the menu.`);
   if (command === "status") { console.log(JSON.stringify(await client.command("status"), null, 2)); return; }
   if (command === "capture") { console.log(capture(client, await client.command("capture"))); return; }
   if (command === "reload" || command === "reset" || command === "menu") { console.log(JSON.stringify(await client.command(command), null, 2)); return; }
+  if (command === "kill") { console.log(JSON.stringify(await client.kernelControl("kill"), null, 2)); return; }
   if (command === "native") {
     if (info?.titleId !== title) throw new Error("replacement must match the installed title; build it with --title");
     if (!/^[0-9a-f]{32}$/.test(info.nativeBuild) || !/^[\w.-]+\.self$/.test(info.self)) throw new Error("invalid native build metadata");
     const payload = readFileSync(join(dirname(metadataPath), info.self));
     if (createHash("sha256").update(payload).digest("hex") !== info.selfSha256) throw new Error("SELF does not match its build metadata");
-    const result = await client.command("native", { payload, build: info.nativeBuild });
-    console.log(JSON.stringify(result, null, 2)); return;
+    console.log(JSON.stringify(await client.command("native", { payload, build: info.nativeBuild }), null, 2)); return;
   }
   async function push() {
     if (!/^sha256:[0-9a-f]{64}$/.test(info?.profileHash ?? "")) throw new Error("push needs development metadata with profileHash; rebuild");

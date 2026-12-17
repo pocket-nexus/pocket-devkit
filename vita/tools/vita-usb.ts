@@ -1,57 +1,86 @@
-// bun vita/tools/vita-usb.ts — build the pinned USBHostFS kernel driver and
-// its matching host (vita-usb/README.md). Builds and `serve` call
-// prepareVitaUsb(); the command line prints the paths it produced.
+// bun vita/tools/vita-usb.ts — build the zero-hook Pocket Vita USB kernel
+// driver (pocket-usb.skprx), its weak user syscall stub archive, and the
+// matching libusb-1.0 host daemon (pocket-vita-usbd).
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BUILD, ROOT } from "./paths.ts";
 
-export const VITA_USB_REVISION = "074283858c15ae2ffbac79807d7b06680ce3f9bd";
 export const VITA_USB_PID = 0x0f01;
+
+const USB_SRC_DIR = join(ROOT, "vita/tools/vita-usb");
+const SOURCE_FILES = [
+  "CMakeLists.txt",
+  "pocket_usb.yml",
+  "pocket_usb_wire.h",
+  "pocket_usb.c",
+  "pocket_usbd.c",
+] as const;
 
 async function run(argv: string[], cwd = ROOT, env = process.env): Promise<void> {
   const child = Bun.spawn(argv, { cwd, env, stdout: "inherit", stderr: "inherit" });
-  if (await child.exited !== 0) throw new Error(`Vita USB build failed: ${argv.join(" ")}`);
+  if ((await child.exited) !== 0) throw new Error(`Vita USB build failed: ${argv.join(" ")}`);
 }
 
-/** Build the pinned USB driver and its matching host, without a boot plugin install. */
+/** Build the kernel driver, user syscall stub archive, and optional libusb-1.0 host daemon. */
 export async function prepareVitaUsb(options: { host?: boolean } = {}) {
   const cache = join(BUILD, "toolchains/vita-usb");
-  const source = join(cache, "source");
-  const patch = join(ROOT, "vita/tools/vita-usb/usbhostfs.patch");
-  const fingerprint = createHash("sha256").update(VITA_USB_REVISION).update(readFileSync(patch)).digest("hex");
+  const build = join(cache, "build");
   mkdirSync(cache, { recursive: true });
-  if (!existsSync(join(source, ".git"))) {
-    await run(["git", "clone", "https://github.com/Cpasjuste/usbhostfs.git", source]);
+
+  const hash = createHash("sha256");
+  for (const name of SOURCE_FILES) {
+    hash.update(name);
+    hash.update(readFileSync(join(USB_SRC_DIR, name)));
   }
-  const stamp = join(cache, "source.sha256");
-  if (!existsSync(stamp) || readFileSync(stamp, "utf8") !== fingerprint) {
-    // This checkout is an owned build cache, never the developer's checkout.
-    await run(["git", "checkout", "--force", VITA_USB_REVISION], source);
-    await run(["git", "apply", patch], source);
+  const fingerprint = hash.digest("hex");
+  const stamp = join(cache, "driver.sha256");
+  const driver = join(build, "pocket-usb.skprx");
+  const stubLib = join(build, "libPocketVitaUsb_stub_weak.a");
+
+  if (!existsSync(stamp) || readFileSync(stamp, "utf8") !== fingerprint || !existsSync(driver) || !existsSync(stubLib)) {
+    const sdk = process.env.VITASDK ?? join(process.env.HOME!, "vitasdk");
+    rmSync(build, { recursive: true, force: true });
+    mkdirSync(build, { recursive: true });
+    await run(["cmake", "-S", USB_SRC_DIR, "-B", build], ROOT, { ...process.env, VITASDK: sdk });
+    await run(["cmake", "--build", build, "-j4"], ROOT, { ...process.env, VITASDK: sdk });
+
+    // Enforce zero firmware-private SceSysmemForKernel or taiHEN kernel hook imports.
+    const imports = Bun.spawnSync([join(sdk, "bin/arm-vita-eabi-readelf"), "-SW", join(build, "pocket_usb")], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (imports.exitCode !== 0) throw new Error("cannot inspect Vita USB driver imports");
+    const sections = imports.stdout.toString();
+    if (/\.vitalink\.fstubs\.(SceSysmemForKernel|taihenForKernel)\b/.test(sections)) {
+      throw new Error("Vita USB driver imports forbidden kernel-private or hook libraries");
+    }
     writeFileSync(stamp, fingerprint);
   }
-  const sdk = process.env.VITASDK ?? join(process.env.HOME!, "vitasdk");
-  const build = join(cache, "build");
-  await run(["cmake", "-S", join(source, "usbhostfs"), "-B", build, "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"], ROOT, { ...process.env, VITASDK: sdk });
-  await run(["cmake", "--build", build, "-j4"]);
-  // Kernel-private library NIDs vary by firmware. Keep them out of the SELF's
-  // static dependencies: hooks_io resolves the supported exports at startup.
-  const imports = Bun.spawnSync([join(sdk, "bin/arm-vita-eabi-readelf"), "-SW", join(build, "usbhostfs")],
-    { stdout: "pipe", stderr: "pipe" });
-  if (imports.exitCode !== 0) throw new Error("cannot inspect Vita USB driver imports");
-  if (/\.vitalink\.fstubs\.SceSysmemForKernel\b/.test(imports.stdout.toString())) {
-    throw new Error("Vita USB driver statically imports firmware-specific SceSysmemForKernel");
+
+  const host = join(cache, "pocket-vita-usbd");
+  const hostStamp = join(cache, "host.sha256");
+  if (options.host && (!existsSync(host) || !existsSync(hostStamp) || readFileSync(hostStamp, "utf8") !== fingerprint)) {
+    const pkg = Bun.spawnSync(["pkg-config", "--cflags", "--libs", "libusb-1.0"], { stdout: "pipe", stderr: "pipe" });
+    if (pkg.exitCode !== 0) {
+      throw new Error("Vita USB host requires libusb-1.0 and pkg-config (macOS: brew install libusb pkgconf)");
+    }
+    const flags = pkg.stdout.toString().trim().split(/\s+/).filter(Boolean);
+    await run([
+      process.env.CC ?? "cc",
+      "-O2",
+      "-Wall",
+      "-Wextra",
+      `-I${USB_SRC_DIR}`,
+      join(USB_SRC_DIR, "pocket_usbd.c"),
+      ...flags,
+      "-o",
+      host,
+    ]);
+    writeFileSync(hostStamp, fingerprint);
   }
-  const host = join(cache, "pocket-vita-usbhostfs");
-  if (options.host) {
-    const pkg = Bun.spawnSync(["pkg-config", "--cflags", "--libs", "libusb"], { stdout: "pipe", stderr: "pipe" });
-    if (pkg.exitCode !== 0) throw new Error("Vita USB host needs libusb-compat and pkg-config (macOS: brew install libusb-compat pkgconf)");
-    await run([process.env.CC ?? "cc", "-O2", "-DPC_SIDE", "-D_FILE_OFFSET_BITS=64", "-include", "dirent.h", "-include", "limits.h",
-      `-I${join(source, "usbhostfs")}`, join(source, "usbhostfs_pc/main.c"), join(source, "usbhostfs_pc/hostfs.c"),
-      ...pkg.stdout.toString().trim().split(/\s+/), "-lpthread", "-o", host]);
-  }
-  return { driver: join(build, "usbhostfs.skprx"), host, fingerprint };
+
+  return { driver, stubDir: build, host, fingerprint };
 }
 
 if (import.meta.main) console.log(JSON.stringify(await prepareVitaUsb({ host: true }), null, 2));

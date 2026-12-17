@@ -11,6 +11,7 @@ fn main() {
         "POCKETJS_VITA_PLAN",
         "POCKETJS_VITA_TITLE_ID",
         "POCKETJS_NATIVE_BUILD",
+        "POCKETJS_VITA_USB_STUB_DIR",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -35,4 +36,10 @@ fn main() {
     // taiLoadStartKernelModuleForUser and _vshKernelSearchModuleByName: the driver.
     println!("cargo:rustc-link-lib=taihen_stub_weak");
     println!("cargo:rustc-link-lib=SceVshBridge_stub");
+    if let Ok(stub_dir) = env::var("POCKETJS_VITA_USB_STUB_DIR") {
+        if !stub_dir.is_empty() {
+            println!("cargo:rustc-link-search=native={stub_dir}");
+            println!("cargo:rustc-link-lib=static=PocketVitaUsb_stub_weak");
+        }
+    }
 }
