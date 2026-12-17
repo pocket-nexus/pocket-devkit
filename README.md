@@ -13,8 +13,9 @@ submodule; this repository builds on its Vita program library
 | --- | --- |
 | `vita/app/` | The Pocket Devkit application (`dev.pocket-nexus.devkit`, title `P25BFE5E2`) and its LiveArea art in `vita/app/vita/` |
 | `vita/program/` | The Vita program: a binary crate over the `pocketjs-vita` library with the USB developer host (`src/dev.rs`, `src/dev_protocol.rs`, `src/dev_delivery.rs`), the developer menu (`src/devmenu*`) and its frame loop (`src/main.rs`) |
-| `vita/tools/` | `vita-dev.ts` (the `bun run vita` commands), the USB mailbox client, the USBHostFS driver and host build (`vita-usb.ts`, `vita-usb/`), the Vita build (`build.ts`) and the SDK pin (`sdk.ts`) |
+| `vita/tools/` | `vita-dev.ts` (the `bun run vita` commands), the USB mailbox client, the `pocket-usb` kernel driver and host daemon build (`vita-usb.ts`, `vita-usb/`), the Vita build (`build.ts`) and the SDK pin (`sdk.ts`) |
 | `vita/test/` | Host tests: the USB client, the device protocol compiled for the computer, the program lockfile |
+| `skills/pocket-devkit/` | Agent skill (`SKILL.md`) for operating the PS Vita USB development loop |
 | `vendor/pocketjs/` | PocketJS, at the commit this repository is tested against |
 
 ## Requirements
@@ -28,10 +29,10 @@ submodule; this repository builds on its Vita program library
   taiHEN port** into `<dir>/vitasdk` and prints the path; it supports macOS on
   arm64. Another VitaSDK works when it holds `libtaihen_stub_weak.a`,
   `libtaihenForKernel_stub.a` and `libtaihenModuleUtils_stub.a`.
-- CMake and a C compiler for the kernel driver. The first build clones the
-  pinned USBHostFS source; later builds use `.pocket-build/toolchains/vita-usb/`.
-- For `serve`, the USB host links libusb 0.1 compatibility headers through
-  pkg-config: on macOS install `libusb-compat` and `pkgconf` with Homebrew.
+- CMake and a C compiler for the kernel driver. `bun vita/tools/vita-usb.ts`
+  compiles `vita/tools/vita-usb/` into `.pocket-build/toolchains/vita-usb/`.
+- For `serve`, the USB daemon links `libusb-1.0` through `pkg-config`: on macOS
+  install `libusb` and `pkgconf` with Homebrew.
 
 ```sh
 git clone --recurse-submodules https://github.com/pocket-nexus/pocket-devkit.git
@@ -55,7 +56,7 @@ one Solid.
 | VPK path | Source |
 | --- | --- |
 | `eboot.bin` | `vita/program`, signed as an unsafe-homebrew SELF |
-| `pocket-usbhostfs.skprx` | the USBHostFS kernel driver (`vita/tools/vita-usb/`) |
+| `pocket-usb.skprx` | the `pocket-usb` kernel driver (`vita/tools/vita-usb/`) |
 | `sce_sys/icon0.png`, `sce_sys/livearea/contents/*` | `vita/app/vita/` over PocketJS's defaults |
 | `sce_sys/param.sfo` | `vita-mksfoex` with the title id |
 
@@ -77,17 +78,21 @@ updating the lockfile from PocketJS's.
 
 ## USB transport
 
-**The program enables USB debugging in every build.** The VPK contains the
-USBHostFS kernel driver; application launch loads it through taiHEN, which
-requires HENkaku's unsafe homebrew permission.
+**The program enables USB debugging in every build.** The VPK contains
+`pocket-usb.skprx`; application launch loads it through taiHEN, which requires
+HENkaku's unsafe homebrew permission. If the driver was not resident when the
+initial process loaded, startup re-executes the active slot once so the module
+manager binds the `PocketVitaUsbForUser` weak syscalls.
 
-**USB carries updates, status, commands, and framebuffer captures.** There is
-no Wi-Fi discovery or wireless fallback. The computer serves an isolated
-directory as `host0:`. The app's worker owns every USB filesystem operation;
-the rendering thread exchanges one request/reply at a time with that worker.
-Successful USB status exchanges reset the display and automatic-suspend idle
-timers. Manual suspend remains available; disconnected apps keep the system's
-idle behavior.
+**USB carries updates, status, commands, framebuffer captures, and host-share
+file exchanges.** There is no Wi-Fi discovery or wireless fallback. One kernel
+thread owns the Bulk endpoints under bounded microsecond timeouts without
+hooking `SceIofilemgr` or mounting a virtual filesystem. The app's worker
+exchanges status, commands, and captures with the driver through
+`PocketVitaUsbForUser` syscalls; the rendering thread exchanges one
+request/reply at a time with that worker. Successful USB status exchanges reset
+the display and automatic-suspend idle timers. Manual suspend remains
+available; disconnected apps keep the system's idle behavior.
 
 **Pocket Devkit (`vita/app`, title `P25BFE5E2`) is the development
 container.** Install its VPK once. Its screen waits for a build over USB;
@@ -150,9 +155,11 @@ native faults can require reopening the LiveArea bubble or rebooting the
 device.
 
 **The menu reports driver loading and startup errors.** `0x8002d003` means
-a module dependency library is missing. The driver resolves the sysmem export
-for the SDK's 3.60 and 3.63 library identifiers at startup; the build rejects
-a static import of that library. Startup diagnostics are stored in
+a module dependency library is missing. The driver links public driver exports
+(`SceUdcdForDriver`, `SceThreadmgrForDriver`, `SceIofilemgrForDriver`,
+`SceSysmemForDriver`, `SceCpuForDriver`, `SceSysclibForDriver`,
+`SceAppMgrForDriver`) and rejects `SceSysmemForKernel` imports and `taiHEN`
+hook imports at build time. Startup diagnostics are stored in
 `ux0:data/pocketjs-dev/<TITLE_ID>/startup.json` and `driver.json` for retrieval
 through VitaShell USB storage when the debug transport cannot connect.
 
@@ -229,11 +236,14 @@ receipt. Firmware launch errors are returned by the existing process.
 
 The kernel driver remains loaded across native replacement and application
 exit. Each process queries the kernel module namespace and reuses a resident
-driver before attempting a load. It is not added to `tai/config.txt`;
-rebooting unloads it and restores the system's USB mode. Exit the host process
-before returning to VitaShell USB storage. If another USB plugin owns the
-port, disable that plugin for the development session and reboot before
-starting Pocket Devkit.
+driver before attempting a load. While the driver is resident, **`bun run vita
+kill` terminates an unresponsive user process through `SceAppMgrForDriver`, and
+`bun run vita reset` or `bun run vita native` calls `sceAppMgrLoadExec` from
+the user-space USB worker thread if the rendering thread fails to reach a frame
+boundary.** The driver is not added to `tai/config.txt`; rebooting unloads it
+and restores the system's USB mode. Exit the host process before returning to
+VitaShell USB storage. If another USB plugin owns the port, disable that plugin
+for the development session and reboot before starting Pocket Devkit.
 
 ## Generic runtime
 
@@ -294,5 +304,4 @@ physical acceptance. Keep per-run results in ignored
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The USBHostFS source the build fetches keeps its
-upstream notices (`vita/tools/vita-usb/README.md`).
+MIT; see [LICENSE](LICENSE).

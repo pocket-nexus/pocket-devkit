@@ -31,7 +31,7 @@ const profile = POCKET_PROFILES.vita;
 /** vitaTitleId("dev.pocket-nexus.devkit"): the installed container's title. */
 export const DEVKIT_TITLE_ID = vitaTitleId("dev.pocket-nexus.devkit");
 /** The VPK path the program loads the driver from (src/dev.rs start_driver). */
-const DRIVER_VPK_PATH = "pocket-usbhostfs.skprx";
+const DRIVER_VPK_PATH = "pocket-usb.skprx";
 
 export interface DevkitBuild {
   /** The application's pocket.host.config.ts. Default: vita/app (Pocket Devkit). */
@@ -97,6 +97,7 @@ export async function buildDevkit(options: DevkitBuild = {}): Promise<string> {
           POCKETJS_VITA_PLAN: application?.planPath ?? "",
           POCKETJS_VITA_TITLE_ID: titleId,
           POCKETJS_NATIVE_BUILD: nativeBuild,
+          POCKETJS_VITA_USB_STUB_DIR: usb.stubDir,
         },
         // HENkaku loads the kernel driver only for an unsafe-homebrew SELF.
         unsafe: true,

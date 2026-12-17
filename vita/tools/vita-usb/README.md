@@ -1,33 +1,12 @@
-# Vita USB dependency
+# Pocket Vita USB Transport
 
-`bun vita/tools/vita-usb.ts` builds Cpasjuste/usbhostfs at
-`074283858c15ae2ffbac79807d7b06680ce3f9bd` with the adjacent patch.
-The source stays in the ignored toolchain cache. The upstream PSPLINK files
-retain their BSD notices; Vita port authorship stays in the upstream checkout.
+`bun vita/tools/vita-usb.ts` builds `pocket-usb.skprx`, its weak user syscall stub archive (`libPocketVitaUsb_stub_weak.a`), and the computer daemon (`pocket-vita-usbd`) from the C sources in this directory.
 
-The patch uses current VitaSDK UDCD layouts and cache APIs, the SDK kernel C
-library, and an experimental USB product ID `054c:0f01`. This local development
-ID separates the transport from a PSP using PSPLINK (`054c:01c9`); it is not a
-Sony-assigned PocketJS product ID. The matching host client selects only this
-ID. The patch also rejects oversized USB replies, preserves failed-open
-errors, and cancels pending endpoint requests on cable detach.
-No TCP/Wi-Fi transport is involved.
+## Mechanism
 
-File read, write, and seek hooks release the kernel object reference acquired
-for each operation, including failed transfers. Closing a file releases its
-lookup reference before deleting the owned UID.
-
-`SceSysmemForKernel` has different library/function NIDs in the SDK's 3.60
-and 3.63 databases. The driver resolves `ksceGUIDKernelCreateWithOpt` through
-taiHEN at startup. It has no static import of that firmware-dependent library;
-the build inspects the linked ELF to enforce this. Resolution, USB activation,
-and I/O hook failures are recorded in the per-title `driver.json` diagnostic.
-Descriptor tables include zero-length terminators and are initialized before
-driver registration. Failed USB takeover restores the system controller and
-MTP driver; the diagnostic retains the failure and each recovery result.
-`startCallback` identifies whether UDCD entered the driver's start callback.
-
-The VPK carries the kernel driver. The program loads it through taiHEN after
-application launch; it does not edit `tai/config.txt`. HENkaku's unsafe homebrew
-permission is needed for kernel loading. The driver persists across native
-process replacement. A device reboot unloads it.
+- **Zero VFS hooks.** The kernel driver links public driver stubs (`SceUdcdForDriver`, `SceThreadmgrForDriver`, `SceIofilemgrForDriver`, `SceSysmemForDriver`, `SceCpuForDriver`, `SceSysclibForDriver`, `SceAppMgrForDriver`). It installs no `taiHEN` hooks on `SceIofilemgr` and imports no firmware-specific `SceSysmemForKernel` NIDs. The build checks the linked ELF sections to enforce this boundary.
+- **Single-owner Bulk endpoints with bounded waits.** One kernel thread (`PocketUsbThread`) owns Bulk IN (`0x81`) and Bulk OUT (`0x02`) under USB ID `054c:0f01`. Every `ksceKernelWaitEventFlag` and `ksceKernelWaitSema` call passes a microsecond timeout; expired endpoint transfers execute `ksceUdcdReqCancelAll` and drain completion before buffer reuse.
+- **Short-packet DMA framing.** Wire packets carry a 24-byte `PocketUsbHdr` (`magic = "PKU1"`) and up to `15 KiB` of payload inside a `16 KiB` DMA buffer (within `SceUdcd`'s `32 KiB` per-request DMA limit). `pocket_usb_wire_size()` pads any 64-byte-multiple frame by 4 bytes so every USB Full-Speed (64B) and Hi-Speed (512B) Bulk transfer ends on a short packet without Zero-Length Packet stalls.
+- **Stateless host-driven polling (`libusb-1.0`).** `pocket-vita-usbd` initiates every request/response exchange over `libusb-1.0` and calls `libusb_release_interface` + `libusb_close` on teardown without issuing `libusb_reset_device`. Reconnection across Vita sleep/wake, cable replug, or host daemon restart requires no one-shot attach handshake.
+- **Kernel-resident process health and termination.** `PocketUsbThread` tracks user-process heartbeats (`appAlive`, `appPid`) across process exits and serves `PUSB_OP_APP_CTRL` (`kill`) through `ksceAppMgrKillProcess`.
+- **Weak user syscalls (`PocketVitaUsbForUser`).** The VPK packages `pocket-usb.skprx`; application startup loads it through `taiLoadStartKernelModuleForUser` without editing `tai/config.txt`. User threads publish status, poll commands, stream payloads from `ux0:/data/pocketjs-dev/usb-payload.bin`, return GXM framebuffer captures, and exchange host-share files through `pocketUsbProxyExchange`.

@@ -65,6 +65,57 @@ export class VitaUsbClient {
     return status;
   }
 
+  /** Live kernel-driver health (`pocket-usb.skprx`), available even when no user app is running. */
+  kernelStatus(): Record<string, any> | undefined {
+    const path = join(this.directory, "kernel.json");
+    try {
+      if (Date.now() - statSync(path).mtimeMs > 3000) return undefined;
+      const ks = JSON.parse(readFileSync(path, "utf8"));
+      return ks?.connected === true && ks?.titleId === this.titleId ? ks : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Execute a kernel-resident process operation (`kill`). */
+  async kernelControl(op: "kill"): Promise<Record<string, any>> {
+    const kDeadline = Date.now() + Math.min(this.timeoutMs, 3000);
+    while (!this.kernelStatus()) {
+      if (Date.now() >= kDeadline) {
+        throw new RuntimeUnavailable("Vita kernel USB link is offline; check cable and `bun run vita serve`");
+      }
+      await Bun.sleep(40);
+    }
+
+    const id = randomBytes(16).toString("hex");
+    const lock = join(this.directory, "command.lock");
+    try { mkdirSync(lock); } catch { throw new Error("another Vita USB command owns this session"); }
+    const respPath = join(this.directory, "kernel-resp.json");
+    try {
+      rmSync(respPath, { force: true });
+      atomicWrite(join(this.directory, "kernel-req.json"), JSON.stringify({ id, op }));
+
+      const deadline = Date.now() + this.timeoutMs;
+      while (Date.now() < deadline) {
+        const resp = readOptional<Record<string, any>>(respPath);
+        if (resp?.id === id) {
+          rmSync(respPath, { force: true });
+          if (!resp.ok) {
+            throw new Error(resp.error ?? `kernel ${op} failed (status=${resp.status}, result=${resp.result})`);
+          }
+          const staleReq = readOptional<Command>(join(this.directory, "request.json"));
+          if (staleReq) this.retire(staleReq);
+          return { killed: true, requestId: id };
+        }
+        await Bun.sleep(60);
+      }
+      throw new Error(`kernel ${op}: timed out waiting for driver receipt`);
+    } finally {
+      rmSync(join(this.directory, "kernel-req.json"), { force: true });
+      rmSync(lock, { recursive: true, force: true });
+    }
+  }
+
   async waitFor(predicate: (status: Record<string, any>) => boolean): Promise<Record<string, any>> {
     const deadline = Date.now() + this.timeoutMs;
     while (Date.now() < deadline) {

@@ -205,3 +205,24 @@ test("device Rust admission consumes the TypeScript bundle format", async () => 
   if (code !== 0 || child.signalCode !== null) throw new Error(stdout + stderr);
   expect(stdout).toContain("9 passed");
 }, 120_000);
+
+test("kernel kill terminates an unresponsive process and retires stale requests", async () => {
+  const { client: c, status } = client();
+  atomicWrite(join(c.directory, "request.json"), JSON.stringify({ version: 1, session: status.session, id: "c".repeat(32), op: "capture" }));
+  atomicWrite(join(c.directory, "kernel.json"), JSON.stringify({ version: 1, transport: "pocket-usb", connected: true, titleId: c.titleId, appAlive: true, appPid: 12345 }));
+  expect(c.kernelStatus()?.appAlive).toBe(true);
+
+  const op = c.kernelControl("kill");
+  let req: Record<string, any> | undefined;
+  for (let i = 0; i < 30 && !req; i++) {
+    await Bun.sleep(10);
+    if (existsSync(join(c.directory, "kernel-req.json"))) {
+      req = JSON.parse(readFileSync(join(c.directory, "kernel-req.json"), "utf8"));
+    }
+  }
+  expect(req?.op).toBe("kill");
+  atomicWrite(join(c.directory, "kernel-resp.json"), JSON.stringify({ id: req!.id, ok: true, status: 0, result: 0 }));
+  const res = await op;
+  expect(res.killed).toBe(true);
+  expect(existsSync(join(c.directory, "request.json"))).toBe(false);
+});
